@@ -76,7 +76,7 @@ struct SharedState {
     config: EnvConfig,
     layout: Arc<LayoutStore>,
     auth: Arc<AuthManager>,
-    prefs: PrefsStore,
+    prefs: Arc<PrefsStore>,
     profiles: ProfileCache,
     menus: MenuManager,
     gadgets: GadgetManager,
@@ -117,16 +117,18 @@ impl HypoliaLobby {
                 config.orchestrator_token.clone(),
             ))
         });
+        let prefs = Arc::new(PrefsStore::default());
         let leaderboard = Arc::new(LeaderboardHud::new(
             Arc::clone(&layout),
             orchestrator.clone(),
+            Arc::clone(&prefs),
         ));
         Self {
             state: Arc::new(SharedState {
                 config,
                 layout,
                 auth,
-                prefs: PrefsStore::default(),
+                prefs,
                 profiles: ProfileCache::default(),
                 menus: MenuManager::default(),
                 gadgets: GadgetManager::default(),
@@ -1917,12 +1919,21 @@ impl HypoliaLobby {
             }
 
             lobby.refresh_single_player_ui(&player).await;
+            lobby
+                .state
+                .leaderboard
+                .show_for(player.uuid, &srv.world)
+                .await;
             lobby.sync_progression(&player).await;
         });
     }
 
     async fn on_player_leave(&self, event: &PlayerLeave) {
         let player = event.player();
+        self.state
+            .leaderboard
+            .hide_for(player.uuid, &player.server().world)
+            .await;
         self.state.auth.cancel_pending(player.uuid);
         self.state.auth.evict(player.uuid);
         self.state.menus.discard_options(player.uuid);
@@ -2072,7 +2083,7 @@ impl HypoliaLobby {
             let game = self
                 .state
                 .leaderboard
-                .switch_game(&player.server().world)
+                .switch_game(player.uuid, &player.server().world)
                 .await;
             let pitch = match game {
                 GameKind::SheepWars => 1.0,

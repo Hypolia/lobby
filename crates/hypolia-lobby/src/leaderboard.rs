@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use hypolia_protocol::{GameKind, Leaderboard, LeaderboardEntry};
-use rspigot_plugin::{Billboard, DisplayProps, Entity, InteractionBox, Server, TextDisplay, World};
+use rspigot_plugin::{
+    Billboard, DisplayProps, Entity, InteractionBox, Server, TextDisplay, Uuid, World,
+};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::config::LayoutStore;
 use crate::orchestrator::OrchestratorClient;
+use crate::prefs::PrefsStore;
 use crate::progress_menus::game_label;
 
 pub const BOARD_SIZE: u32 = 10;
@@ -97,9 +99,21 @@ pub fn chunk_of(x: f64, z: f64) -> (i32, i32) {
 
 #[derive(Debug, Default)]
 struct Slot {
-    display: Option<i32>,
+    displays: HashMap<Uuid, i32>,
     hitbox: Option<i32>,
     chunk: Option<(i32, i32)>,
+}
+
+fn display_key(uuid: Uuid) -> String {
+    format!("{META_KEY}:{uuid}")
+}
+
+fn next_game(current: GameKind) -> GameKind {
+    let index = GameKind::ALL
+        .iter()
+        .position(|game| *game == current)
+        .unwrap_or(0);
+    GameKind::ALL[(index + 1) % GameKind::ALL.len()]
 }
 
 struct Scan {
@@ -151,43 +165,43 @@ async fn spawn_marked(
 pub struct LeaderboardHud {
     layout: Arc<LayoutStore>,
     orchestrator: Option<Arc<OrchestratorClient>>,
+    prefs: Arc<PrefsStore>,
     cache: RwLock<BTreeMap<GameKind, Leaderboard>>,
-    shown: AtomicUsize,
     slot: Mutex<Slot>,
 }
 
 impl LeaderboardHud {
-    pub fn new(layout: Arc<LayoutStore>, orchestrator: Option<Arc<OrchestratorClient>>) -> Self {
+    pub fn new(
+        layout: Arc<LayoutStore>,
+        orchestrator: Option<Arc<OrchestratorClient>>,
+        prefs: Arc<PrefsStore>,
+    ) -> Self {
         Self {
             layout,
             orchestrator,
+            prefs,
             cache: RwLock::new(BTreeMap::new()),
-            shown: AtomicUsize::new(0),
             slot: Mutex::new(Slot::default()),
         }
     }
 
-    pub fn shown_game(&self) -> GameKind {
-        GameKind::ALL[self.shown.load(Ordering::Relaxed) % GameKind::ALL.len()]
-    }
-
-    fn advance(&self) {
-        self.shown.fetch_add(1, Ordering::Relaxed);
+    pub fn shown_game(&self, uuid: Uuid) -> GameKind {
+        self.prefs.get(uuid).leaderboard_game
     }
 
     pub async fn is_hitbox(&self, entity_id: i32) -> bool {
         self.slot.lock().await.hitbox == Some(entity_id)
     }
 
-    /// Shows the next game on the board, for every player.
-    pub async fn switch_game(&self, world: &World) -> GameKind {
-        self.advance();
-        self.redraw(world).await;
-        self.shown_game()
+    /// Shows the next game on the board, for this player only.
+    pub async fn switch_game(&self, uuid: Uuid, world: &World) -> GameKind {
+        let next = next_game(self.shown_game(uuid));
+        self.prefs.update(uuid, |p| p.leaderboard_game = next);
+        self.redraw(uuid, world).await;
+        next
     }
 
-    pub fn text(&self) -> String {
-        let game = self.shown_game();
+    pub fn text_for(&self, game: GameKind) -> String {
         let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
         format_board(game, cache.get(&game))
     }
@@ -200,8 +214,9 @@ impl LeaderboardHud {
             .is_empty()
     }
 
-    fn spec(&self) -> TextDisplay {
-        TextDisplay::new(self.text()).props(DisplayProps::default().billboard(Billboard::Center))
+    fn spec(&self, game: GameKind) -> TextDisplay {
+        TextDisplay::new(self.text_for(game))
+            .props(DisplayProps::default().billboard(Billboard::Center))
     }
 
     /// Fetches every game; a failure keeps the previous data of that game.
@@ -224,8 +239,47 @@ impl LeaderboardHud {
         }
     }
 
-    /// Brings the world in line with the layout: spawns, moves or removes the
-    /// single leaderboard display. Safe to call as often as needed.
+    /// Spawns or refreshes the leaderboard display of one player, showing the
+    /// game stored in their prefs. Called when a player joins.
+    pub async fn show_for(&self, uuid: Uuid, world: &World) {
+        let Some(spot) = self.layout.snapshot().leaderboard else {
+            return;
+        };
+        let mut slot = self.slot.lock().await;
+        let key = display_key(uuid);
+        let tracked = slot.displays.get(&uuid).copied();
+        let Some(board) = scan(world, &key, true, tracked).await else {
+            return;
+        };
+        let position = spot.position();
+        if board.plan.spawn {
+            if let Some(id) =
+                spawn_marked(world, &key, position, self.spec(self.shown_game(uuid))).await
+            {
+                slot.displays.insert(uuid, id);
+            }
+        } else if let Some(entity) = board.tracked(tracked) {
+            entity.teleport(position);
+            entity.display.edit(self.spec(self.shown_game(uuid)));
+        }
+    }
+
+    /// Removes the leaderboard display of a player who left.
+    pub async fn hide_for(&self, uuid: Uuid, world: &World) {
+        let mut slot = self.slot.lock().await;
+        let Some(id) = slot.displays.remove(&uuid) else {
+            return;
+        };
+        let key = display_key(uuid);
+        if let Ok(found) = world.entities.with_meta(&key).await {
+            for entity in found.iter().filter(|e| e.entity_id == id) {
+                entity.remove();
+            }
+        }
+    }
+
+    /// Brings the world in line with the layout: force loads the board's chunk
+    /// and spawns, moves or removes the hitbox. Safe to call as often as needed.
     pub async fn sync(&self, world: &World) {
         let spot = self.layout.snapshot().leaderboard;
         if spot.is_some() && !self.has_data() {
@@ -248,24 +302,22 @@ impl LeaderboardHud {
             tracing::warn!("Impossible de charger le chunk du tableau : {err}");
             return;
         }
-        let Some(board) = scan(world, META_KEY, spot.is_some(), slot.display).await else {
-            return;
-        };
         let Some(hitbox) = scan(world, HITBOX_KEY, spot.is_some(), slot.hitbox).await else {
             return;
         };
         let Some(spot) = spot else {
-            slot.display = None;
+            for (uuid, id) in slot.displays.drain() {
+                let key = display_key(uuid);
+                if let Ok(found) = world.entities.with_meta(&key).await {
+                    for entity in found.iter().filter(|e| e.entity_id == id) {
+                        entity.remove();
+                    }
+                }
+            }
             slot.hitbox = None;
             return;
         };
         let position = spot.position();
-        if board.plan.spawn {
-            slot.display = spawn_marked(world, META_KEY, position, self.spec()).await;
-        } else if let Some(entity) = board.tracked(slot.display) {
-            entity.teleport(position);
-            entity.display.edit(self.spec());
-        }
         let area = || InteractionBox::new(HITBOX_WIDTH, HITBOX_HEIGHT).response(true);
         if hitbox.plan.spawn {
             slot.hitbox = spawn_marked(world, HITBOX_KEY, position, area()).await;
@@ -274,15 +326,16 @@ impl LeaderboardHud {
         }
     }
 
-    async fn redraw(&self, world: &World) {
+    async fn redraw(&self, uuid: Uuid, world: &World) {
         let slot = self.slot.lock().await;
-        let Some(id) = slot.display else {
+        let Some(id) = slot.displays.get(&uuid).copied() else {
             return;
         };
-        match world.entities.with_meta(META_KEY).await {
+        let key = display_key(uuid);
+        match world.entities.with_meta(&key).await {
             Ok(found) => {
                 if let Some(entity) = found.iter().find(|e| e.entity_id == id) {
-                    entity.display.edit(self.spec());
+                    entity.display.edit(self.spec(self.shown_game(uuid)));
                 }
             }
             Err(err) => tracing::warn!("Impossible de rafraîchir le tableau : {err}"),
@@ -297,6 +350,10 @@ impl LeaderboardHud {
             refresh.tick().await;
             if self.layout.snapshot().leaderboard.is_some() {
                 self.refresh().await;
+                let uuids: Vec<Uuid> = self.slot.lock().await.displays.keys().copied().collect();
+                for uuid in uuids {
+                    self.redraw(uuid, &server.world).await;
+                }
                 self.sync(&server.world).await;
             }
         }
@@ -306,6 +363,27 @@ impl LeaderboardHud {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefs::PrefsStore;
+
+    #[test]
+    fn next_game_cycles_through_all_games() {
+        assert_eq!(next_game(GameKind::SheepWars), GameKind::TowerWars);
+        assert_eq!(next_game(GameKind::TowerWars), GameKind::DeACoudre);
+        assert_eq!(next_game(GameKind::DeACoudre), GameKind::SheepWars);
+    }
+
+    #[test]
+    fn two_players_with_different_games_get_different_texts() {
+        let prefs = PrefsStore::default();
+        let alex = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        prefs.update(bob, |p| p.leaderboard_game = GameKind::TowerWars);
+        let text_alex = format_board(prefs.get(alex).leaderboard_game, None);
+        let text_bob = format_board(prefs.get(bob).leaderboard_game, None);
+        assert_ne!(text_alex, text_bob);
+        assert!(text_alex.contains("SheepWars"), "{text_alex}");
+        assert!(text_bob.contains("TowerWars"), "{text_bob}");
+    }
 
     fn entry(rank: u32, name: &str, wins: u32) -> LeaderboardEntry {
         LeaderboardEntry {
