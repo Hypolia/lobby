@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use hypolia_protocol::GameKind;
 use rspigot_plugin::{Player, Uuid};
 
 use crate::gadgets::{AuraTrail, LobbyGadget};
@@ -55,6 +56,7 @@ pub struct PlayerPrefs {
     pub build_mode: bool,
     pub equipped_gadget: Option<LobbyGadget>,
     pub aura_trail: AuraTrail,
+    pub leaderboard_game: GameKind,
 }
 
 impl Default for PlayerPrefs {
@@ -67,6 +69,7 @@ impl Default for PlayerPrefs {
             build_mode: false,
             equipped_gadget: Some(LobbyGadget::FeatherDash),
             aura_trail: AuraTrail::None,
+            leaderboard_game: GameKind::ALL[0],
         }
     }
 }
