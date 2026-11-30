@@ -91,6 +91,16 @@ pub fn reconcile(configured: bool, tracked: Option<i32>, found: &[i32]) -> Recon
     }
 }
 
+/// Board displays found in the world that no online player owns: the shared
+/// display left by older versions, or the ones left behind by a shutdown.
+pub fn orphans(found: &[i32], tracked: &[i32]) -> Vec<i32> {
+    found
+        .iter()
+        .copied()
+        .filter(|id| !tracked.contains(id))
+        .collect()
+}
+
 /// Chunk holding a block position. The server only summons entities in loaded
 /// chunks, and the lobby is often empty, so the board's chunk is force loaded.
 pub fn chunk_of(x: f64, z: f64) -> (i32, i32) {
@@ -147,18 +157,39 @@ async fn scan(world: &World, key: &str, configured: bool, tracked: Option<i32>) 
 async fn spawn_marked(
     world: &World,
     key: &str,
+    extra_keys: &[&str],
     position: rspigot_plugin::Position,
     spec: impl Into<rspigot_plugin::DisplaySpec>,
 ) -> Option<i32> {
     match world.objects.spawn_display(position, spec).await {
         Ok(entity) => {
             entity.meta.set(key, true);
+            for extra in extra_keys {
+                entity.meta.set(*extra, true);
+            }
             Some(entity.entity_id)
         }
         Err(err) => {
             tracing::warn!("Impossible de placer {key} : {err}");
             None
         }
+    }
+}
+
+/// Removes every board display that is not tracked for an online player.
+async fn remove_orphans(world: &World, slot: &Slot) {
+    let found = match world.entities.with_meta(META_KEY).await {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!("Impossible de lister les entités {META_KEY} : {err}");
+            return;
+        }
+    };
+    let ids: Vec<i32> = found.iter().map(|e| e.entity_id).collect();
+    let tracked: Vec<i32> = slot.displays.values().copied().collect();
+    let remove = orphans(&ids, &tracked);
+    for entity in found.iter().filter(|e| remove.contains(&e.entity_id)) {
+        entity.remove();
     }
 }
 
@@ -253,9 +284,8 @@ impl LeaderboardHud {
         };
         let position = spot.position();
         if board.plan.spawn {
-            if let Some(id) =
-                spawn_marked(world, &key, position, self.spec(self.shown_game(uuid))).await
-            {
+            let spec = self.spec(self.shown_game(uuid));
+            if let Some(id) = spawn_marked(world, &key, &[META_KEY], position, spec).await {
                 slot.displays.insert(uuid, id);
             }
         } else if let Some(entity) = board.tracked(tracked) {
@@ -315,12 +345,14 @@ impl LeaderboardHud {
                 }
             }
             slot.hitbox = None;
+            remove_orphans(world, &slot).await;
             return;
         };
+        remove_orphans(world, &slot).await;
         let position = spot.position();
         let area = || InteractionBox::new(HITBOX_WIDTH, HITBOX_HEIGHT).response(true);
         if hitbox.plan.spawn {
-            slot.hitbox = spawn_marked(world, HITBOX_KEY, position, area()).await;
+            slot.hitbox = spawn_marked(world, HITBOX_KEY, &[], position, area()).await;
         } else if let Some(entity) = hitbox.tracked(slot.hitbox) {
             entity.teleport(position);
         }
@@ -344,6 +376,15 @@ impl LeaderboardHud {
 
     pub async fn run(self: Arc<Self>, server: Server) {
         self.sync(&server.world).await;
+        // Players already online when the plugin (re)loads never fire a join.
+        match server.get_players().await {
+            Ok(online) => {
+                for player in online {
+                    self.show_for(player.uuid, &server.world).await;
+                }
+            }
+            Err(err) => tracing::warn!("Impossible de lister les joueurs en ligne : {err}"),
+        }
         let mut refresh = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -489,6 +530,22 @@ mod tests {
     fn data_never_received_reads_unavailable() {
         let text = format_board(GameKind::SheepWars, None);
         assert_eq!(lines_of(&text)[2], "§7Classement indisponible");
+    }
+
+    #[test]
+    fn the_legacy_shared_display_and_leftovers_are_orphans() {
+        assert_eq!(orphans(&[1, 4, 7, 9], &[4, 9]), vec![1, 7]);
+    }
+
+    #[test]
+    fn tracked_displays_are_never_orphans() {
+        assert_eq!(orphans(&[4, 9], &[4, 9, 12]), Vec::<i32>::new());
+        assert_eq!(orphans(&[], &[4]), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn without_online_players_every_display_is_an_orphan() {
+        assert_eq!(orphans(&[3, 5], &[]), vec![3, 5]);
     }
 
     #[test]
